@@ -15,6 +15,9 @@ public class CollectionFilter
     /// <summary>Only the collection with exactly this (live) slug.</summary>
     public string? Slug { get; init; }
 
+    /// <summary>Only the collection whose draft has exactly this slug.</summary>
+    public string? DraftSlug { get; init; }
+
     /// <summary><c>true</c>: only collections visitors see (published at least once); <c>false</c>: only those never published.</summary>
     public bool? IsLive { get; init; }
 

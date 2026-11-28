@@ -99,9 +99,11 @@ public class CollectionItemValidationService(
 
     private async Task CheckSlugAsync(Collection collection, string slug, Guid? itemId, Dictionary<string, string[]> errors, CancellationToken cancellationToken)
     {
-        var existing = await itemCoreService.GetCollectionItemAsync(new CollectionItemFilter { CollectionId = collection.Id, Slug = slug }, cancellationToken);
+        var live = await itemCoreService.GetCollectionItemsAsync(new CollectionItemFilter { CollectionId = collection.Id, Slug = slug }, cancellationToken);
+        var drafted = await itemCoreService.GetCollectionItemsAsync(new CollectionItemFilter { CollectionId = collection.Id, DraftSlug = slug }, cancellationToken);
 
-        if (existing is not null && existing.Id != itemId)
+        // Another item's draft counts too: when both are published, they'd share the address.
+        if (live.Concat(drafted).Any(i => i.Id != itemId))
             errors["slug"] = [$"Another {collection.SingularName.ToLowerInvariant()} already uses /{collection.Slug}/{slug}."];
     }
 

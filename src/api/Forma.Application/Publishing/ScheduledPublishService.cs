@@ -5,6 +5,7 @@ using Forma.Infrastructure.Daos;
 using Forma.Infrastructure.Persistence;
 using Forma.Infrastructure.Repositories.ScheduledPublishEntries;
 using Forma.Infrastructure.Repositories.ScheduledPublishes;
+using Microsoft.Extensions.Logging;
 
 namespace Forma.Application.Publishing;
 
@@ -62,7 +63,8 @@ public class ScheduledPublishService(
     IPublishCheckService checkService,
     IPublishService publishService,
     ITransactionRunner transactionRunner,
-    TimeProvider timeProvider) : IScheduledPublishService
+    TimeProvider timeProvider,
+    ILogger<ScheduledPublishService> logger) : IScheduledPublishService
 {
     private static readonly ScheduledPublishDaoStatus[] Pending = [ScheduledPublishDaoStatus.Pending];
     private static readonly ScheduledPublishDaoStatus[] PendingOrFailed = [ScheduledPublishDaoStatus.Pending, ScheduledPublishDaoStatus.Failed];
@@ -82,7 +84,17 @@ public class ScheduledPublishService(
         return details;
     }
 
-    public async Task<ScheduleOutcome> ScheduleAsync(PublishSelection selection, DateTime publishAt, CancellationToken cancellationToken = default)
+    /// <remarks>
+    /// The check runs in the same transaction as the insert, so two requests can't both put a draft in a scheduled
+    /// publish: the second one sees the first one's entries.
+    /// </remarks>
+    public Task<ScheduleOutcome> ScheduleAsync(PublishSelection selection, DateTime publishAt, CancellationToken cancellationToken = default) =>
+        transactionRunner.RunAsync(
+            ct => ScheduleInTransactionAsync(selection, publishAt, ct),
+            commit: outcome => outcome is ScheduleOutcome.Scheduled,
+            cancellationToken);
+
+    private async Task<ScheduleOutcome> ScheduleInTransactionAsync(PublishSelection selection, DateTime publishAt, CancellationToken cancellationToken)
     {
         var check = await checkService.CheckAsync(selection, cancellationToken);
 
@@ -95,19 +107,21 @@ public class ScheduledPublishService(
         if (!check.CanPublish)
             return new ScheduleOutcome.Blocked(check);
 
-        var publish = await transactionRunner.RunAsync(async ct =>
-        {
-            var created = await publishCoreService.CreateAsync(new ScheduledPublishInsert { WebsiteId = selection.WebsiteId, PublishAt = publishAt }, ct);
+        var publish = await publishCoreService.CreateAsync(new ScheduledPublishInsert { WebsiteId = selection.WebsiteId, PublishAt = publishAt }, cancellationToken);
 
-            await entryCoreService.CreateAsync(Entries(created.Id, check), ct);
-
-            return created;
-        }, cancellationToken: cancellationToken);
+        await entryCoreService.CreateAsync(Entries(publish.Id, check), cancellationToken);
 
         return new ScheduleOutcome.Scheduled(await DetailsAsync(publish, check.State, cancellationToken));
     }
 
-    public async Task<ScheduleOutcome> ChangeAsync(Guid id, DateTime? publishAt, Func<Guid, PublishSelection>? selection, CancellationToken cancellationToken = default)
+    /// <remarks>Checked in the same transaction as the change, as <see cref="ScheduleAsync"/> is.</remarks>
+    public Task<ScheduleOutcome> ChangeAsync(Guid id, DateTime? publishAt, Func<Guid, PublishSelection>? selection, CancellationToken cancellationToken = default) =>
+        transactionRunner.RunAsync(
+            ct => ChangeInTransactionAsync(id, publishAt, selection, ct),
+            commit: outcome => outcome is ScheduleOutcome.Scheduled,
+            cancellationToken);
+
+    private async Task<ScheduleOutcome> ChangeInTransactionAsync(Guid id, DateTime? publishAt, Func<Guid, PublishSelection>? selection, CancellationToken cancellationToken)
     {
         var publish = await publishCoreService.GetScheduledPublishAsync(new ScheduledPublishFilter { Id = id, Statuses = PendingOrFailed }, cancellationToken);
 
@@ -128,18 +142,15 @@ public class ScheduledPublishService(
         if (!check.CanPublish)
             return new ScheduleOutcome.Blocked(check);
 
-        var changed = await transactionRunner.RunAsync(async ct =>
-        {
-            if (selection is not null)
-                await ReplaceEntriesAsync(publish.Id, check, ct);
+        if (selection is not null)
+            await ReplaceEntriesAsync(publish.Id, check, cancellationToken);
 
-            return await publishCoreService.UpdateAsync(publish.Id, new ScheduledPublishUpdate
-            {
-                PublishAt = time,
-                Status = ScheduledPublishStatus.Pending,
-                Issues = [],
-            }, ct);
-        }, cancellationToken: cancellationToken);
+        var changed = await publishCoreService.UpdateAsync(publish.Id, new ScheduledPublishUpdate
+        {
+            PublishAt = time,
+            Status = ScheduledPublishStatus.Pending,
+            Issues = [],
+        }, cancellationToken);
 
         return new ScheduleOutcome.Scheduled(await DetailsAsync(changed!, check.State, cancellationToken));
     }
@@ -186,7 +197,10 @@ public class ScheduledPublishService(
         return due.Count;
     }
 
-    /// <summary>Publishes it now: <c>Published</c> when it went live, <c>Failed</c> with the issues when anything blocked it.</summary>
+    /// <summary>
+    /// Publishes it now. When it goes live, <see cref="IPublishService"/> marks it <c>Published</c> in the publish's own
+    /// transaction; when anything blocks it or the publish throws, it is marked <c>Failed</c> with the issues.
+    /// </summary>
     private async Task RunAsync(ScheduledPublish publish, CancellationToken cancellationToken)
     {
         var selection = await SelectionOfAsync(publish, cancellationToken);
@@ -198,31 +212,36 @@ public class ScheduledPublishService(
             return;
         }
 
-        PublishOutcome outcome;
+        var outcome = await TryPublishAsync(publish, selection, cancellationToken);
 
+        if (outcome is PublishOutcome.Published)
+            return;
+
+        var issues = outcome is PublishOutcome.Blocked blocked
+            ? blocked.Check.Issues.Where(i => i.Severity == IssueSeverity.Error).ToList()
+            : [FailedIssue()];
+
+        await CompleteAsync(publish, ScheduledPublishStatus.Failed, issues, now, cancellationToken);
+    }
+
+    /// <summary>The publish's outcome, or <c>null</c> when it threw (logged): nothing went live, because it rolled back.</summary>
+    private async Task<PublishOutcome?> TryPublishAsync(ScheduledPublish publish, PublishSelection selection, CancellationToken cancellationToken)
+    {
         try
         {
-            outcome = await publishService.PublishAsync(selection, publish.Id, cancellationToken);
+            return await publishService.PublishAsync(selection, publish.Id, cancellationToken);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            outcome = new PublishOutcome.NotFound();
+            logger.LogError(exception, "Scheduled publish {PublishId} of website {WebsiteId} failed; nothing was published.", publish.Id, publish.WebsiteId);
+            return null;
         }
-
-        var (status, issues) = outcome switch
-        {
-            PublishOutcome.Published => (ScheduledPublishStatus.Published, []),
-            PublishOutcome.Blocked blocked => (ScheduledPublishStatus.Failed, blocked.Check.Issues.Where(i => i.Severity == IssueSeverity.Error).ToList()),
-            _ => (ScheduledPublishStatus.Failed, new List<PublishIssue> { FailedIssue(publish) }),
-        };
-
-        await CompleteAsync(publish, status, issues, now, cancellationToken);
     }
 
     private Task CompleteAsync(ScheduledPublish publish, ScheduledPublishStatus status, IReadOnlyList<PublishIssue> issues, DateTime now, CancellationToken cancellationToken) =>
         publishCoreService.UpdateAsync(publish.Id, new ScheduledPublishUpdate { Status = status, Issues = issues, CompletedAt = now }, cancellationToken);
 
-    private static PublishIssue FailedIssue(ScheduledPublish publish) =>
+    private static PublishIssue FailedIssue() =>
         new(IssueSeverity.Error, "publish.failed", "Something went wrong while publishing. Nothing was published.", null);
 
     /// <summary>What a request to schedule gets wrong that the publish check doesn't look at: the time, empty drafts, and double scheduling.</summary>

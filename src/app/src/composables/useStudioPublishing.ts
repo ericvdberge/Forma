@@ -98,9 +98,8 @@ export function useStudioPublishing(ctx: PublishingContext) {
     else issues.value = found
   }
 
-  /** After publishing: the page's warnings, worth a look. */
+  /** After publishing: the page's warnings, worth a look. (usePublishing already logged the publish.) */
   function onPublished(warnings: PublishIssueDto[]) {
-    logActivity(`You published ‘${pageTitle.value}’`, 'page')
     const mine = warnings.filter((w) => w.entity?.id === page.value?.pageId)
     issues.value = mine.length ? mine : null
   }

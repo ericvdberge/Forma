@@ -148,10 +148,9 @@ function removeField(i: number) {
   fields.value.splice(i, 1)
 }
 
-/** Fields the values can move to: the other fields of the draft, of the same type first. */
+/** Fields the values can move to: the other fields of the draft of the same type (the API refuses any other). */
 function moveTargets(field: CollectionField) {
-  const others = fields.value.filter((f) => f.id !== field.id)
-  return [...others.filter((f) => f.type === field.type), ...others.filter((f) => f.type !== field.type)]
+  return fields.value.filter((f) => f.id !== field.id && f.type === field.type)
 }
 
 function confirmRemove(move: boolean) {
@@ -169,7 +168,7 @@ function changeMove(field: CollectionField) {
 
 const moveLabel = (field: CollectionField) => {
   const to = valueMoves.value[field.id]
-  const target = to ? fields.value.find((f) => f.id === to) : undefined
+  const target = to ? fields.value.find((f) => f.id === to && f.type === field.type) : undefined
   return target ? `Values move to ${target.label}` : 'Values are removed'
 }
 
@@ -191,16 +190,18 @@ const fieldError = (i: number) => errorFor(`fields[${i}].label`)
 const formError = computed(() => errorFor('fields'))
 
 function draft(): CollectionDraft {
-  const kept = new Set(fields.value.map((f) => f.id))
-  const removed = new Set(removedFields.value.map((f) => f.id))
+  const kept = new Map(fields.value.map((f) => [f.id, f.type]))
+  const removed = new Map(removedFields.value.map((f) => [f.id, f.type]))
+  // A field whose type changed since the move was chosen can't take the values anymore: they are removed instead.
+  const target = (from: string, to: string | null) => (to !== null && kept.get(to) === removed.get(from) ? to : null)
   return {
     name: name.value.trim(),
     singularName: singularName.value.trim(),
     slug: slug.value.trim(),
     icon: icon.value,
     fields: fields.value.map(({ key: _, ...f }) => ({ ...f, label: f.label.trim() })),
-    // Only moves away from fields that are removed, to fields that stay.
-    valueMoves: Object.fromEntries(Object.entries(valueMoves.value).filter(([from, to]) => removed.has(from) && (to === null || kept.has(to)))),
+    // Only moves away from fields that are removed, to fields of the same type that stay.
+    valueMoves: Object.fromEntries(Object.entries(valueMoves.value).filter(([from]) => removed.has(from)).map(([from, to]) => [from, target(from, to)])),
   }
 }
 

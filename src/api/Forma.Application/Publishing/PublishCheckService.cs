@@ -39,7 +39,8 @@ public interface IPublishCheckService
 public class PublishCheckService(
     IWebsiteStateLoader stateLoader,
     ICollectionItemValidationService itemValidationService,
-    IPageContentValidationService pageValidationService) : IPublishCheckService
+    IPageContentValidationService pageValidationService,
+    TimeProvider timeProvider) : IPublishCheckService
 {
     /// <summary>How many rounds of "this draft needs that one" are followed.</summary>
     private const int MaxNeedRounds = 4;
@@ -82,27 +83,28 @@ public class PublishCheckService(
             .Select(c => c.Id)
             .ToHashSet();
 
-        var collections = ViewCollections(state, changed);
-        var items = ViewItems(state, selection, collections, changed, issues);
+        var now = timeProvider.GetUtcNow().UtcDateTime;
+        var collections = ViewCollections(state, changed, now);
+        var items = ViewItems(state, selection, collections, changed, now, issues);
         var site = new SiteSnapshot(state.Media, state.Pages, collections.Values.ToList(), items.Select(i => i.View).ToList());
 
         CheckItems(state, collections, items, issues);
-        CheckItemSlugs(collections, items, issues);
-        CheckCollectionSlugs(state, collections, changed, issues);
+        CheckItemSlugs(state, selection, issues);
+        CheckCollectionSlugs(state, changed, issues);
         CheckPages(state, selection, site, changed, issues);
 
         return issues;
     }
 
     /// <summary>The live collections as visitors would see them: the draft's slug and fields for those being published.</summary>
-    private static Dictionary<Guid, Collection> ViewCollections(WebsiteState state, HashSet<Guid> changed)
+    private static Dictionary<Guid, Collection> ViewCollections(WebsiteState state, HashSet<Guid> changed, DateTime now)
     {
         var view = new Dictionary<Guid, Collection>();
 
         foreach (var collection in state.Collections)
         {
             if (changed.Contains(collection.Id))
-                view[collection.Id] = AsPublished(collection);
+                view[collection.Id] = AsPublished(collection, now);
             else if (collection.IsLive)
                 view[collection.Id] = collection;
         }
@@ -110,7 +112,7 @@ public class PublishCheckService(
         return view;
     }
 
-    private static Collection AsPublished(Collection collection) => new()
+    private static Collection AsPublished(Collection collection, DateTime now) => new()
     {
         Id = collection.Id,
         WebsiteId = collection.WebsiteId,
@@ -119,7 +121,7 @@ public class PublishCheckService(
         Slug = collection.DraftSlug ?? collection.Slug,
         Icon = collection.Icon,
         Fields = collection.DraftFields ?? collection.Fields,
-        PublishedAt = collection.PublishedAt ?? DateTime.UtcNow,
+        PublishedAt = collection.PublishedAt ?? now,
         CreatedAt = collection.CreatedAt,
         UpdatedAt = collection.UpdatedAt,
     };
@@ -135,6 +137,7 @@ public class PublishCheckService(
         PublishSelection selection,
         Dictionary<Guid, Collection> collections,
         HashSet<Guid> changed,
+        DateTime now,
         List<PublishIssue> issues)
     {
         var view = new List<ItemView>();
@@ -167,7 +170,7 @@ public class PublishCheckService(
                 CollectionId = item.CollectionId,
                 Slug = inPublish ? item.DraftSlug ?? item.Slug : item.Slug,
                 Values = values,
-                PublishedAt = item.PublishedAt ?? DateTime.UtcNow,
+                PublishedAt = item.PublishedAt ?? now,
                 CreatedAt = item.CreatedAt,
                 UpdatedAt = item.UpdatedAt,
             };
@@ -195,36 +198,67 @@ public class PublishCheckService(
         }
     }
 
-    /// <summary>Two live items of a collection can't share an address.</summary>
-    private static void CheckItemSlugs(Dictionary<Guid, Collection> collections, List<ItemView> items, List<PublishIssue> issues)
+    /// <summary>
+    /// Two items of a collection can't share an address. Every item counts, also those that were never published: they
+    /// hold their address already, and the database keeps addresses unique.
+    /// </summary>
+    private static void CheckItemSlugs(WebsiteState state, PublishSelection selection, List<PublishIssue> issues)
     {
-        var duplicates = items
-            .GroupBy(i => (i.View.CollectionId, Slug: i.View.Slug.ToLowerInvariant()))
-            .Where(g => g.Count() > 1 && g.Any(i => i.Checked));
+        var slugs = state.Items
+            .Select(i => (Item: i, InPublish: i.HasDraft && selection.Items.Contains(i.Id)))
+            .Select(i => (i.Item, i.InPublish, Slug: i.InPublish ? i.Item.DraftSlug ?? i.Item.Slug : i.Item.Slug))
+            .ToList();
+
+        var duplicates = slugs
+            .GroupBy(i => (i.Item.CollectionId, Slug: i.Slug.ToLowerInvariant()))
+            .Where(g => g.Count() > 1 && g.Any(i => i.InPublish));
 
         foreach (var group in duplicates)
         {
-            var collection = collections[group.Key.CollectionId];
+            var collection = state.Collection(group.Key.CollectionId)!;
 
             foreach (var item in group.Where(i => i.InPublish))
-                issues.Add(Error(
-                    "item.slug_taken",
-                    $"Another {collection.SingularName.ToLowerInvariant()} already uses /{collection.Slug}/{item.View.Slug}.",
-                    item.Source.Ref(collection),
-                    field: "slug"));
+            {
+                var others = group.Where(o => o.Item.Id != item.Item.Id).Select(o => o.Item).ToList();
+
+                issues.Add(Error("item.slug_taken", ItemSlugTaken(collection, item.Slug, others), item.Item.Ref(collection), field: "slug"));
+            }
         }
     }
 
-    /// <summary>Two live collections of a website can't share an address.</summary>
-    private static void CheckCollectionSlugs(WebsiteState state, Dictionary<Guid, Collection> collections, HashSet<Guid> changed, List<PublishIssue> issues)
+    private static string ItemSlugTaken(Collection collection, string slug, List<CollectionItem> others)
     {
+        var address = $"/{collection.Slug}/{slug}";
+        var name = collection.SingularName.ToLowerInvariant();
+
+        if (others.All(o => !o.IsLive))
+            return $"Another {name} that isn't published yet already uses {address}. Give one of them another address.";
+
+        return $"Another {name} already uses {address}.";
+    }
+
+    /// <summary>
+    /// Two collections of a website can't share an address. Every collection counts, also those that were never
+    /// published: they hold their address already, and the database keeps addresses unique.
+    /// </summary>
+    private static void CheckCollectionSlugs(WebsiteState state, HashSet<Guid> changed, List<PublishIssue> issues)
+    {
+        string SlugOf(Collection c) => changed.Contains(c.Id) ? c.DraftSlug ?? c.Slug : c.Slug;
+
         foreach (var id in changed)
         {
-            var slug = collections[id].Slug;
-            var other = collections.Values.FirstOrDefault(c => c.Id != id && string.Equals(c.Slug, slug, StringComparison.OrdinalIgnoreCase));
+            var collection = state.Collection(id)!;
+            var slug = SlugOf(collection);
+            var other = state.Collections.FirstOrDefault(c => c.Id != id && string.Equals(SlugOf(c), slug, StringComparison.OrdinalIgnoreCase));
 
-            if (other is not null)
-                issues.Add(Error("collection.slug_taken", $"The collection ‘{other.Name}’ already uses /{slug}.", state.Collection(id)!.Ref(), field: "slug"));
+            if (other is null)
+                continue;
+
+            var message = other.IsLive
+                ? $"The collection ‘{other.Name}’ already uses /{slug}."
+                : $"The collection ‘{other.Name}’, which isn't published yet, already uses /{slug}. Give one of them another address.";
+
+            issues.Add(Error("collection.slug_taken", message, collection.Ref(), field: "slug"));
         }
     }
 
@@ -344,7 +378,7 @@ public class PublishCheckService(
         {
             var added = new List<PublishNeed>();
 
-            foreach (var candidate in Candidates(state, current))
+            foreach (var candidate in Candidates(state, current, issues.Where(i => blocking.Contains(Key(i)))))
             {
                 var trial = ErrorKeys(Evaluate(state, current.With(candidate)));
                 var fixedIssues = issues.Where(i => blocking.Contains(Key(i)) && !trial.Contains(Key(i))).ToList();
@@ -365,11 +399,39 @@ public class PublishCheckService(
         return needs;
     }
 
-    /// <summary>Every draft of the website that isn't in <paramref name="selection"/>.</summary>
-    private static IEnumerable<EntityRef> Candidates(WebsiteState state, PublishSelection selection) =>
-        DraftDescriber.Drafts(state)
+    /// <summary>
+    /// The drafts not in <paramref name="selection"/> that could fix one of the <paramref name="errors"/>: the entity an
+    /// error is about, the collections it shows, and for a taken address the other items or collections. Only these are
+    /// tried, so a check doesn't evaluate the site once for every draft of the website.
+    /// </summary>
+    private static IEnumerable<EntityRef> Candidates(WebsiteState state, PublishSelection selection, IEnumerable<PublishIssue> errors)
+    {
+        var related = new HashSet<(DraftKind, Guid)>();
+
+        foreach (var issue in errors)
+        {
+            if (issue.Entity is not { } entity)
+                continue;
+
+            related.Add((entity.Kind, entity.Id));
+
+            foreach (var collectionId in RelatedCollections(state, entity))
+                related.Add((DraftKind.Collection, collectionId));
+
+            if (issue.Code == "item.slug_taken" && entity.CollectionId is { } itemsOf)
+                foreach (var item in state.Items.Where(i => i.CollectionId == itemsOf))
+                    related.Add((DraftKind.Item, item.Id));
+
+            if (issue.Code == "collection.slug_taken")
+                foreach (var collection in state.Collections)
+                    related.Add((DraftKind.Collection, collection.Id));
+        }
+
+        return DraftDescriber.Drafts(state)
             .Select(d => d.Entity)
+            .Where(e => related.Contains((e.Kind, e.Id)))
             .Where(e => !selection.Contains(e.Kind, e.Id));
+    }
 
     /// <summary>What in the publish an issue is about: the entity itself, or the collections it shows.</summary>
     private static IReadOnlyList<EntityRef> NeededBy(WebsiteState state, PublishSelection selection, List<PublishIssue> fixedIssues)

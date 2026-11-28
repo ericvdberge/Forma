@@ -103,16 +103,25 @@ async function onPublish() {
   }
 }
 
-async function onSchedule() {
+/** Saves what isn't saved yet, then hands what was saved to `next`. Ignored while saving or publishing. */
+async function afterSaving(next: (entity: EntityRefDto) => void) {
   menuOpen.value = false
-  const entity = await saved()
-  if (entity) schedule.value = { websiteId: props.websiteId, entries: [entity] }
+  if (busy.value) return
+  busy.value = 'save'
+  try {
+    const entity = await saved()
+    if (entity) next(entity)
+  } finally {
+    busy.value = null
+  }
 }
 
-async function onPublishWithOthers() {
-  menuOpen.value = false
-  const entity = await saved()
-  if (entity) openDialog(props.websiteId, [entity])
+function onSchedule() {
+  return afterSaving((entity) => (schedule.value = { websiteId: props.websiteId, entries: [entity] }))
+}
+
+function onPublishWithOthers() {
+  return afterSaving((entity) => openDialog(props.websiteId, [entity]))
 }
 
 async function onDiscard() {

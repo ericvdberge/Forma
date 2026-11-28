@@ -4,6 +4,7 @@ using Forma.Api.Mappers;
 using Forma.Application.Entities;
 using Forma.Application.Publishing;
 using Forma.Application.Services;
+using Forma.Infrastructure.Persistence;
 using Forma.Infrastructure.Repositories.PageContents;
 using Forma.Infrastructure.Repositories.Pages;
 using Microsoft.AspNetCore.Http.HttpResults;
@@ -106,24 +107,40 @@ public class PageContentEndpoints : IEndpoints
     /// <param name="pageCoreService">Service that reads pages.</param>
     /// <param name="pageContentCoreService">Service that stores page content.</param>
     /// <param name="scheduledPublishService">Service that takes the page out of its scheduled publish.</param>
+    /// <param name="transactionRunner">Discards the draft and takes it out of its scheduled publish together.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
-    /// <returns>204, or 404.</returns>
+    /// <returns>204, a validation problem, or 404.</returns>
     /// <response code="204">The draft is gone (or there was none).</response>
+    /// <response code="400">The page was never published, so there is no live version to go back to.</response>
     /// <response code="404">No page exists with this id.</response>
-    internal static async Task<Results<NoContent, NotFound>> DiscardDraftAsync(
+    internal static async Task<Results<NoContent, ValidationProblem, NotFound>> DiscardDraftAsync(
         Guid pageId,
         IPageCoreService pageCoreService,
         IPageContentCoreService pageContentCoreService,
         IScheduledPublishService scheduledPublishService,
+        ITransactionRunner transactionRunner,
         CancellationToken cancellationToken)
     {
         var page = await pageCoreService.GetPageAsync(new PageFilter { Id = pageId }, cancellationToken);
         if (page is null)
             return TypedResults.NotFound();
 
-        await pageContentCoreService.UpdateAsync(page.Id, new PageContentUpdate { ClearDraft = true }, cancellationToken);
+        var content = await pageContentCoreService.GetPageContentAsync(new PageContentFilter { PageId = page.Id }, cancellationToken);
 
-        await scheduledPublishService.RemoveAsync(page.WebsiteId, DraftKind.Page, page.Id, cancellationToken);
+        if (content is null || !content.HasDraft)
+            return TypedResults.NoContent();
+
+        if (!content.IsLive)
+            return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["draft"] = [$"{page.Title} was never published, so there is nothing to go back to. Delete it instead."] });
+
+        await transactionRunner.RunAsync(async ct =>
+        {
+            await pageContentCoreService.UpdateAsync(page.Id, new PageContentUpdate { ClearDraft = true }, ct);
+
+            await scheduledPublishService.RemoveAsync(page.WebsiteId, DraftKind.Page, page.Id, ct);
+
+            return true;
+        }, cancellationToken: cancellationToken);
 
         return TypedResults.NoContent();
     }

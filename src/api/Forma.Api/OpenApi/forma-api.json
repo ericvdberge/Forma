@@ -248,7 +248,7 @@
           "Collections"
         ],
         "summary": "Saves a collection's draft: its slug and fields, and where the values of removed fields go.",
-        "description": "Nothing changes on the site until the draft is published. Then the values of each removed field move to the field\r\n`valueMoves` names, or are removed; pages that show a removed field must be published with it.",
+        "description": "Nothing changes on the site until the draft is published. Then the values of each removed field move to the field\n`valueMoves` names, or are removed; pages that show a removed field must be published with it.",
         "operationId": "SaveCollectionDraft",
         "parameters": [
           {
@@ -683,7 +683,7 @@
           "Media"
         ],
         "summary": "Uploads an image to a website's media library and creates its thumbnail.",
-        "description": "Accepts JPEG, PNG, GIF and WebP files up to 10 MB and 100 megapixels. The file's contents are checked\r\nas well as its extension, so a file that is not really a supported image, or is damaged, is rejected.",
+        "description": "Accepts JPEG, PNG, GIF and WebP files up to 10 MB and 100 megapixels. The file's contents are checked\nas well as its extension, so a file that is not really a supported image, or is damaged, is rejected.",
         "operationId": "UploadMedia",
         "requestBody": {
           "description": "Cancels the request.",
@@ -933,7 +933,7 @@
           "Page content"
         ],
         "summary": "Saves a page's draft. Nothing changes on the site until the draft is published.",
-        "description": "Only the document's structure is checked here (block types, ranges, safe links, allowed rich text). Content rules\r\nsuch as missing images or fields that don't exist are checked when it is published (`POST /publish/check`).",
+        "description": "Only the document's structure is checked here (block types, ranges, safe links, allowed rich text). Content rules\nsuch as missing images or fields that don't exist are checked when it is published (`POST /publish/check`).",
         "operationId": "SavePageDraft",
         "parameters": [
           {
@@ -1015,6 +1015,16 @@
         "responses": {
           "204": {
             "description": "The draft is gone (or there was none)."
+          },
+          "400": {
+            "description": "The page was never published, so there is no live version to go back to.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpValidationProblemDetails"
+                }
+              }
+            }
           },
           "404": {
             "description": "No page exists with this id."
@@ -1100,7 +1110,7 @@
           "Publishing"
         ],
         "summary": "Checks a publish against the site as it would be, without publishing anything.",
-        "description": "The answer lists what changes, the issues (errors block publishing), and `needs`: drafts not in the publish\r\nthat would fix a blocking issue.",
+        "description": "The answer lists what changes, the issues (errors block publishing), and `needs`: drafts not in the publish\nthat would fix a blocking issue.",
         "operationId": "CheckPublish",
         "requestBody": {
           "description": "Cancels the request.",

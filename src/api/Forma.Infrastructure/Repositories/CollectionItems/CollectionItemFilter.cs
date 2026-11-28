@@ -18,6 +18,9 @@ public class CollectionItemFilter
     /// <summary>Only the item with exactly this slug.</summary>
     public string? Slug { get; init; }
 
+    /// <summary>Only items whose draft has exactly this slug.</summary>
+    public string? DraftSlug { get; init; }
+
     /// <summary><c>true</c>: only items visitors see (published at least once); <c>false</c>: only items never published.</summary>
     public bool? IsLive { get; init; }
 

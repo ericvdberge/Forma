@@ -31,7 +31,10 @@ public abstract record PublishOutcome
 public interface IPublishService
 {
     /// <param name="selection">What to put live.</param>
-    /// <param name="runningPublishId">The scheduled publish being run, which keeps its entries.</param>
+    /// <param name="runningPublishId">
+    /// The scheduled publish being run: it keeps its entries, and is marked published in the same transaction, so it
+    /// can't stay pending when its drafts went live.
+    /// </param>
     /// <param name="cancellationToken">Cancels the publish.</param>
     Task<PublishOutcome> PublishAsync(PublishSelection selection, Guid? runningPublishId = null, CancellationToken cancellationToken = default);
 }
@@ -73,12 +76,15 @@ public class PublishService(
             await PublishCollectionAsync(collection, now, cancellationToken);
 
         foreach (var id in selection.Items)
-            await PublishItemAsync(id, now, cancellationToken);
+            await PublishItemAsync(selection.WebsiteId, id, now, cancellationToken);
 
         foreach (var page in selection.Pages.Select(state.Page).OfType<Page>())
             await PublishPageAsync(page, now, cancellationToken);
 
         await RemoveFromScheduledPublishesAsync(selection, runningPublishId, now, cancellationToken);
+
+        if (runningPublishId is { } running)
+            await MarkPublishedAsync(running, now, cancellationToken);
 
         return new PublishOutcome.Published(check, now);
     }
@@ -103,7 +109,9 @@ public class PublishService(
     /// <summary>Rewrites every item's live values and draft with the collection's value moves.</summary>
     private async Task MoveItemValuesAsync(Collection collection, CancellationToken cancellationToken)
     {
-        var items = await itemCoreService.GetCollectionItemsAsync(new CollectionItemFilter { CollectionId = collection.Id }, cancellationToken);
+        var items = await itemCoreService.GetCollectionItemsAsync(
+            new CollectionItemFilter { CollectionId = collection.Id, WebsiteId = collection.WebsiteId },
+            cancellationToken);
 
         foreach (var item in items)
         {
@@ -135,9 +143,9 @@ public class PublishService(
     }
 
     /// <summary>Copies the item's draft to live. Read again, because publishing its collection may have moved its values.</summary>
-    private async Task PublishItemAsync(Guid id, DateTime now, CancellationToken cancellationToken)
+    private async Task PublishItemAsync(Guid websiteId, Guid id, DateTime now, CancellationToken cancellationToken)
     {
-        var item = await itemCoreService.GetCollectionItemAsync(new CollectionItemFilter { Id = id }, cancellationToken);
+        var item = await itemCoreService.GetCollectionItemAsync(new CollectionItemFilter { Id = id, WebsiteId = websiteId }, cancellationToken);
 
         if (item is not { HasDraft: true })
             return;
@@ -198,6 +206,14 @@ public class PublishService(
         foreach (var id in emptied)
             await scheduledPublishCoreService.UpdateAsync(id, new ScheduledPublishUpdate { Status = ScheduledPublishStatus.Cancelled, CompletedAt = now }, cancellationToken);
     }
+
+    private Task MarkPublishedAsync(Guid publishId, DateTime now, CancellationToken cancellationToken) =>
+        scheduledPublishCoreService.UpdateAsync(publishId, new ScheduledPublishUpdate
+        {
+            Status = ScheduledPublishStatus.Published,
+            Issues = [],
+            CompletedAt = now,
+        }, cancellationToken);
 
     internal static bool Contains(PublishSelection selection, ScheduledPublishEntry entry) =>
         (entry.CollectionId is { } c && selection.Collections.Contains(c))

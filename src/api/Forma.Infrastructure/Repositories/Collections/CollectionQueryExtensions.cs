@@ -11,6 +11,7 @@ internal static class CollectionQueryExtensions
             .WithId(filter.Id)
             .WithWebsiteId(filter.WebsiteId)
             .WithSlug(filter.Slug)
+            .WithDraftSlug(filter.DraftSlug)
             .WithIsLive(filter.IsLive)
             .WithHasDraft(filter.HasDraft);
 
@@ -22,6 +23,9 @@ internal static class CollectionQueryExtensions
 
     private static IQueryable<CollectionDao> WithSlug(this IQueryable<CollectionDao> query, string? slug) =>
         query.WhereIf(!string.IsNullOrWhiteSpace(slug), c => c.Slug == slug!.Trim());
+
+    private static IQueryable<CollectionDao> WithDraftSlug(this IQueryable<CollectionDao> query, string? draftSlug) =>
+        query.WhereIf(!string.IsNullOrWhiteSpace(draftSlug), c => c.DraftSlug == draftSlug!.Trim());
 
     private static IQueryable<CollectionDao> WithIsLive(this IQueryable<CollectionDao> query, bool? isLive) =>
         query.WhereIf(isLive.HasValue, c => (c.PublishedAt != null) == isLive);

@@ -4,6 +4,7 @@ using Forma.Api.Mappers;
 using Forma.Application.Entities;
 using Forma.Application.Publishing;
 using Forma.Application.Services;
+using Forma.Infrastructure.Persistence;
 using Forma.Infrastructure.Daos;
 using Forma.Infrastructure.Repositories.Collections;
 using Forma.Infrastructure.Repositories.PageBindingUsages;
@@ -272,6 +273,7 @@ public class CollectionEndpoints : IEndpoints
     /// <param name="collectionCoreService">Service that stores collections.</param>
     /// <param name="pageCoreService">Service that reads the detail page.</param>
     /// <param name="scheduledPublishService">Service that takes the collection out of its scheduled publish.</param>
+    /// <param name="transactionRunner">Discards the draft and takes it out of its scheduled publish together.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>The collection, a validation problem, or 404.</returns>
     /// <response code="200">The draft is gone; the body is the collection.</response>
@@ -282,6 +284,7 @@ public class CollectionEndpoints : IEndpoints
         ICollectionCoreService collectionCoreService,
         IPageCoreService pageCoreService,
         IScheduledPublishService scheduledPublishService,
+        ITransactionRunner transactionRunner,
         CancellationToken cancellationToken)
     {
         var collection = await collectionCoreService.GetCollectionAsync(new CollectionFilter { Id = collectionId }, cancellationToken);
@@ -291,9 +294,14 @@ public class CollectionEndpoints : IEndpoints
         if (!collection.IsLive)
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["draft"] = [$"{collection.Name} was never published, so there is nothing to go back to. Delete it instead."] });
 
-        var updated = await collectionCoreService.UpdateAsync(collection.Id, new CollectionUpdate { ClearDraft = true }, cancellationToken);
+        var updated = await transactionRunner.RunAsync(async ct =>
+        {
+            var cleared = await collectionCoreService.UpdateAsync(collection.Id, new CollectionUpdate { ClearDraft = true }, ct);
 
-        await scheduledPublishService.RemoveAsync(collection.WebsiteId, DraftKind.Collection, collection.Id, cancellationToken);
+            await scheduledPublishService.RemoveAsync(collection.WebsiteId, DraftKind.Collection, collection.Id, ct);
+
+            return cleared;
+        }, cancellationToken: cancellationToken);
 
         var detailPage = await GetDetailPageAsync(updated!, pageCoreService, cancellationToken);
 
@@ -317,14 +325,26 @@ public class CollectionEndpoints : IEndpoints
         return deleted ? TypedResults.NoContent() : TypedResults.NotFound();
     }
 
-    /// <summary>A value can only move away from a live field the draft removes, to a field the draft keeps.</summary>
+    /// <summary>
+    /// A value can only move away from a live field the draft removes, to a field of the same type that the draft has.
+    /// </summary>
     private static Dictionary<string, string[]> MoveProblems(Collection collection, IReadOnlyList<CollectionField> fields, IReadOnlyDictionary<string, string?> moves)
     {
         var errors = new Dictionary<string, string[]>();
-        var removed = collection.Fields.Where(f => fields.All(d => d.Id != f.Id)).Select(f => f.Id).ToHashSet();
+        var removed = collection.Fields.Where(f => fields.All(d => d.Id != f.Id)).ToDictionary(f => f.Id);
 
-        foreach (var from in moves.Keys.Where(from => !removed.Contains(from)))
-            errors[$"valueMoves.{from}"] = ["Values can only move away from a field you remove."];
+        foreach (var (from, to) in moves)
+        {
+            if (!removed.TryGetValue(from, out var source))
+            {
+                errors[$"valueMoves.{from}"] = ["Values can only move away from a field you remove."];
+                continue;
+            }
+
+            // The request validator already refused a move to a field the draft doesn't have.
+            if (fields.FirstOrDefault(f => f.Id == to) is { } target && target.Type != source.Type)
+                errors[$"valueMoves.{from}"] = [$"‘{target.Label}’ can't hold the values of ‘{source.Label}’. Choose a field of the same type."];
+        }
 
         return errors;
     }

@@ -39,6 +39,7 @@ public class PageBindingUsageService(
     public async Task RebuildAllIfEmptyAsync(CancellationToken cancellationToken = default)
     {
         var existing = await usageCoreService.GetPageBindingUsagesAsync(new PageBindingUsageFilter(), cancellationToken);
+
         if (existing.Count > 0)
             return;
 

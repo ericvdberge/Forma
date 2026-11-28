@@ -1904,10 +1904,16 @@ export type DiscardPageDraftData = {
 
 export type DiscardPageDraftErrors = {
     /**
+     * The page was never published, so there is no live version to go back to.
+     */
+    400: HttpValidationProblemDetails;
+    /**
      * No page exists with this id.
      */
     404: unknown;
 };
+
+export type DiscardPageDraftError = DiscardPageDraftErrors[keyof DiscardPageDraftErrors];
 
 export type DiscardPageDraftResponses = {
     /**

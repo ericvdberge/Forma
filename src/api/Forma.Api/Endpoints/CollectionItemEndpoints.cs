@@ -4,6 +4,7 @@ using Forma.Api.Mappers;
 using Forma.Application.Entities;
 using Forma.Application.Publishing;
 using Forma.Application.Services;
+using Forma.Infrastructure.Persistence;
 using Forma.Infrastructure.Repositories.CollectionItems;
 using Forma.Infrastructure.Repositories.Collections;
 using Microsoft.AspNetCore.Http.HttpResults;
@@ -169,6 +170,7 @@ public class CollectionItemEndpoints : IEndpoints
     /// <param name="collectionCoreService">Service that reads collections.</param>
     /// <param name="itemCoreService">Service that stores items.</param>
     /// <param name="scheduledPublishService">Service that takes the item out of its scheduled publish.</param>
+    /// <param name="transactionRunner">Discards the draft and takes it out of its scheduled publish together.</param>
     /// <param name="cancellationToken">Cancels the request.</param>
     /// <returns>The item, a validation problem, or 404.</returns>
     /// <response code="200">The draft is gone; the body is the item.</response>
@@ -180,6 +182,7 @@ public class CollectionItemEndpoints : IEndpoints
         ICollectionCoreService collectionCoreService,
         ICollectionItemCoreService itemCoreService,
         IScheduledPublishService scheduledPublishService,
+        ITransactionRunner transactionRunner,
         CancellationToken cancellationToken)
     {
         var collection = await collectionCoreService.GetCollectionAsync(new CollectionFilter { Id = collectionId }, cancellationToken);
@@ -193,9 +196,14 @@ public class CollectionItemEndpoints : IEndpoints
         if (!item.IsLive)
             return TypedResults.ValidationProblem(new Dictionary<string, string[]> { ["draft"] = ["This item was never published, so there is nothing to go back to. Delete it instead."] });
 
-        var saved = await itemCoreService.UpdateAsync(item.Id, new CollectionItemUpdate { ClearDraft = true }, cancellationToken);
+        var saved = await transactionRunner.RunAsync(async ct =>
+        {
+            var cleared = await itemCoreService.UpdateAsync(item.Id, new CollectionItemUpdate { ClearDraft = true }, ct);
 
-        await scheduledPublishService.RemoveAsync(collection.WebsiteId, DraftKind.Item, item.Id, cancellationToken);
+            await scheduledPublishService.RemoveAsync(collection.WebsiteId, DraftKind.Item, item.Id, ct);
+
+            return cleared;
+        }, cancellationToken: cancellationToken);
 
         return TypedResults.Ok(saved!.ToDto());
     }

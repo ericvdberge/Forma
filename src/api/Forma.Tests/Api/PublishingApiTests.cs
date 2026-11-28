@@ -6,6 +6,7 @@ using Forma.Api.Workers;
 using Forma.Application.Documents;
 using Forma.Application.Entities;
 using Forma.Application.Publishing;
+using Forma.Application.Services;
 using Forma.Tests.Builders;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.TestHost;
@@ -205,7 +206,124 @@ public class PublishingApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
         Assert.Equal(["‘Talk page’ is already scheduled for another publish."], problem.Errors["entries"]);
     }
 
+    [Fact]
+    public async Task An_address_another_items_draft_uses_cant_be_given_to_a_new_item()
+    {
+        var talks = await CreateTalksAsync();
+        var item = talks.Items[0];
+        await Client.PutAsJsonAsync($"/collections/{talks.Collection.Id}/items/{item.Id}/draft", Talk("keynote", "Keynote"), PageDocumentJson.Options);
+
+        var create = await Client.PostAsJsonAsync($"/collections/{talks.Collection.Id}/items", Talk("keynote", "Another keynote"), PageDocumentJson.Options);
+        var problem = await create.ReadAsync<HttpValidationProblemDetails>();
+
+        Assert.Equal(HttpStatusCode.BadRequest, create.StatusCode);
+        Assert.Equal([$"Another talk already uses /{talks.Collection.Slug}/keynote."], problem.Errors["slug"]);
+    }
+
+    [Fact]
+    public async Task Publishing_an_address_an_unpublished_item_holds_is_blocked_and_publishes_nothing()
+    {
+        var talks = await CreateTalksAsync();
+        var item = talks.Items[0];
+        var unpublished = await (await Client.PostAsJsonAsync($"/collections/{talks.Collection.Id}/items", Talk("keynote", "Keynote"), PageDocumentJson.Options)).ReadAsync<CollectionItemDto>();
+
+        // A draft saved before addresses in drafts were checked: nothing on the API side stops it any more.
+        await UpdateItemAsync(item.Id, new CollectionItemUpdate { DraftSlug = "keynote", DraftValues = item.Values });
+
+        var publish = await Client.PublishAsync(new PublishRequest(talks.WebsiteId, [], [], [item.Id]));
+        var problem = await publish.ReadAsync<HttpValidationProblemDetails>();
+        var live = await Client.GetAsync<CollectionItemDto>($"/collections/{talks.Collection.Id}/items/{item.Id}");
+
+        Assert.Equal(HttpStatusCode.BadRequest, publish.StatusCode);
+        Assert.Equal(
+            [$"Another talk that isn't published yet already uses /{talks.Collection.Slug}/keynote. Give one of them another address."],
+            problem.Errors.Single().Value);
+        Assert.Equal(item.Slug, live.Slug);
+        Assert.Equal("keynote", unpublished.Slug);
+    }
+
+    [Fact]
+    public async Task An_address_another_collections_draft_uses_cant_be_given_to_a_new_collection()
+    {
+        var talks = await CreateTalksAsync();
+        var slug = $"events-{Guid.NewGuid():N}"[..14];
+        var draft = TalksFields(slug).BuildDraft();
+        await Client.PutAsJsonAsync($"/collections/{talks.Collection.Id}/draft", draft, PageDocumentJson.Options);
+
+        var create = await Client.PostAsJsonAsync("/collections", TalksFields(slug).BuildCreate(talks.WebsiteId), PageDocumentJson.Options);
+        var problem = await create.ReadAsync<HttpValidationProblemDetails>();
+
+        Assert.Equal(HttpStatusCode.BadRequest, create.StatusCode);
+        Assert.Equal([$"The collection ‘Talks’ already uses /{slug}."], problem.Errors["slug"]);
+    }
+
+    [Fact]
+    public async Task Discarding_the_draft_of_a_page_that_was_never_published_is_refused()
+    {
+        var websiteId = (await Client.GetAsync<List<WebsiteDto>>("/websites"))[0].Id;
+        var collection = await (await Client.PostAsJsonAsync("/collections", TalksFields($"talks-{Guid.NewGuid():N}"[..14]).BuildCreate(websiteId), PageDocumentJson.Options)).ReadAsync<CollectionDto>();
+        var detailPageId = collection.DetailPageId!.Value;
+        await Client.SaveDraftAsync(detailPageId, DetailPage("fld_speaker"));
+
+        var discard = await Client.DeleteAsync($"/pages/{detailPageId}/content/draft");
+        var draft = await Client.GetAsync<PageContentDto>($"/pages/{detailPageId}/content?version=draft");
+
+        Assert.Equal(HttpStatusCode.BadRequest, discard.StatusCode);
+        Assert.Equal(ContentVersion.Draft, draft.Version);
+    }
+
+    [Fact]
+    public async Task A_scheduled_publish_that_throws_when_it_runs_publishes_nothing_and_fails()
+    {
+        var talks = await CreateTalksAsync();
+        await Client.SaveDraftAsync(talks.DetailPage.Id, DetailPage("fld_speaker", heading: "Never"));
+        var scheduled = await (await ScheduleAsync(new SchedulePublishRequest(talks.WebsiteId, Clock.GetUtcNow().AddHours(1), [], [talks.DetailPage.Id], []))).ReadAsync<ScheduledPublishDto>();
+        var worker = _app.WorkerWithServices(s => s.AddScoped<IPageBindingUsageService, FailingUsageService>());
+
+        Clock.Advance(TimeSpan.FromHours(2));
+        await worker.RunDueAsync();
+
+        var failed = Assert.Single(await Client.GetAsync<List<ScheduledPublishDto>>($"/scheduled-publishes?websiteId={talks.WebsiteId}"), p => p.Id == scheduled.Id);
+        var page = await Client.GetAsync<PageContentDto>($"/pages/{talks.DetailPage.Id}/content");
+
+        Assert.Equal(ScheduledPublishStatus.Failed, failed.Status);
+        Assert.Equal(["publish.failed"], failed.Issues.Select(i => i.Code));
+        Assert.True(page.HasDraft);
+        Assert.DoesNotContain("Never", PageDocumentSerializer.Serialize(page.Document));
+    }
+
+    [Fact]
+    public async Task Values_can_only_move_to_a_field_of_the_same_type_that_the_draft_keeps()
+    {
+        var talks = await CreateTalksAsync();
+        var fields = TalksFields(talks.Collection.Slug)
+            .WithoutField("fld_speaker")
+            .WithField("fld_rating", "Rating", CollectionFieldType.Number);
+
+        var toMissing = await Client.PutAsJsonAsync(
+            $"/collections/{talks.Collection.Id}/draft",
+            fields.BuildDraft(new Dictionary<string, string?> { ["fld_speaker"] = "fld_gone" }),
+            PageDocumentJson.Options);
+        var toOtherType = await Client.PutAsJsonAsync(
+            $"/collections/{talks.Collection.Id}/draft",
+            fields.BuildDraft(new Dictionary<string, string?> { ["fld_speaker"] = "fld_rating" }),
+            PageDocumentJson.Options);
+
+        Assert.Equal(HttpStatusCode.BadRequest, toMissing.StatusCode);
+        Assert.Equal(["Values can only move to a field the collection has."], (await toMissing.ReadAsync<HttpValidationProblemDetails>()).Errors["ValueMoves"]);
+        Assert.Equal(HttpStatusCode.BadRequest, toOtherType.StatusCode);
+        Assert.Equal(["‘Rating’ can't hold the values of ‘Speaker’. Choose a field of the same type."], (await toOtherType.ReadAsync<HttpValidationProblemDetails>()).Errors["valueMoves.fld_speaker"]);
+    }
+
     /* ---------- Test data ---------- */
+
+    /// <summary>Changes an item the way the API itself can't, e.g. into a state older versions allowed.</summary>
+    private async Task UpdateItemAsync(Guid itemId, CollectionItemUpdate update)
+    {
+        await using var scope = _app.Services.CreateAsyncScope();
+
+        await scope.ServiceProvider.GetRequiredService<ICollectionItemCoreService>().UpdateAsync(itemId, update);
+    }
 
     private sealed record Talks(Guid WebsiteId, CollectionDto Collection, PageDto DetailPage, IReadOnlyList<CollectionItemDto> Items);
 
@@ -286,7 +404,13 @@ public class PublishingApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
 
         public HttpClient Client => _client ??= _app.CreateClient();
 
+        public IServiceProvider Services => _app.Services;
+
         public ScheduledPublishWorker Worker => _app.Services.GetRequiredService<ScheduledPublishWorker>();
+
+        /// <summary>The scheduled publish worker of an API with some services replaced.</summary>
+        public ScheduledPublishWorker WorkerWithServices(Action<IServiceCollection> configure) =>
+            _app.WithWebHostBuilder(b => b.ConfigureTestServices(configure)).Services.GetRequiredService<ScheduledPublishWorker>();
 
         /// <summary>A client of the API with some services replaced.</summary>
         public HttpClient WithServices(Action<IServiceCollection> configure) =>
