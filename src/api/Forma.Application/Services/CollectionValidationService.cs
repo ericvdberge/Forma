@@ -21,9 +21,13 @@ public class CollectionValidationService(ICollectionCoreService collectionCoreSe
     {
         var errors = new Dictionary<string, string[]>();
 
-        var existing = await collectionCoreService.GetCollectionAsync(new CollectionFilter { WebsiteId = websiteId, Slug = slug }, cancellationToken);
+        var live = await collectionCoreService.GetCollectionsAsync(new CollectionFilter { WebsiteId = websiteId, Slug = slug }, cancellationToken);
+        var drafted = await collectionCoreService.GetCollectionsAsync(new CollectionFilter { WebsiteId = websiteId, DraftSlug = slug }, cancellationToken);
 
-        if (existing is not null && existing.Id != collectionId)
+        // Another collection's draft counts too: when both are published, they'd share the address.
+        var existing = live.Concat(drafted).FirstOrDefault(c => c.Id != collectionId);
+
+        if (existing is not null)
             errors["slug"] = [$"The collection ‘{existing.Name}’ already uses /{slug}."];
 
         return errors;
